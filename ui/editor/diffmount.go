@@ -3,7 +3,6 @@ package editor
 import (
 	"fmt"
 	"math"
-	"time"
 
 	"github.com/egoist/mygo/internal/diff"
 	"github.com/egoist/mygo/internal/l10n"
@@ -309,6 +308,7 @@ func (d *DiffState) placing(ed *editor, w, h float32) {
 		if e := &d.eds[i]; e != ed && e.c != nil && e.r.W > 0 {
 			ew, eh := size(i, e)
 			if ew > 0 {
+				e.followOptions()
 				e.sync()
 				e.layout(ew, eh, scale)
 				otherLaidOut = true
@@ -316,12 +316,8 @@ func (d *DiffState) placing(ed *editor, w, h float32) {
 		}
 	}
 	if d.Wrap && (d.eds[0].view.wrapWidth != d.eds[1].view.wrapWidth || d.model.ignoreWhitespace) {
-		budget := time.Duration(0)
-		if d.held != nil && d.held.Peek() {
-			budget = 3 * time.Millisecond
-		}
 		for i := range d.eds {
-			d.eds[i].view.measureWraps(d.eds[i].anchorLine, budget)
+			d.eds[i].view.measureWraps(d.eds[i].anchorLine, 0)
 		}
 	}
 	before := d.blocksV
@@ -435,10 +431,10 @@ func (d *DiffState) mountDivider() ui.Element {
 		if room < 2*minSide {
 			return
 		}
+		ws := d.split.widths(d.split.width)
 		v := max(minSide, min(target, room-minSide))
-		pct := v * 100 / room
-		if pct != d.SplitPercent {
-			d.SplitPercent = pct
+		if v != ws[0] {
+			d.SplitPercent = v * 100 / room
 			d.split.grow = [2]float32{v, room - v}
 			d.root.Relayout()
 		}
@@ -491,6 +487,7 @@ func (d *DiffState) mountDivider() ui.Element {
 // by, a few DIPs over either side, above what is over them.
 func (d *DiffState) mountGrip() ui.Element {
 	var dragStartX, dragStartWidth float32
+	var dragged bool
 	held, setWidth, bridged := d.held, d.setSplitWidth, d.bridgeOn
 	div := d.divider
 	hovered := ui.NewSignal(false)
@@ -516,24 +513,23 @@ func (d *DiffState) mountGrip() ui.Element {
 		case ui.PointerPress:
 			dragStartX = ev.Window.X
 			dragStartWidth = d.split.widths(d.split.width)[0]
+			dragged = false
 			held.Set(true)
 			div.Focus()
 		case ui.PointerMove, ui.PointerRelease:
-			if setWidth != nil {
-				setWidth(dragStartWidth + (ev.Window.X - dragStartX))
+			if held.Peek() {
+				if dx := ev.Window.X - dragStartX; dx != 0 || dragged {
+					dragged = true
+					if setWidth != nil {
+						setWidth(dragStartWidth + dx)
+					}
+				}
 			}
 			if ev.Kind == ui.PointerRelease {
 				held.Set(false)
-				if d.Wrap {
-					d.root.Relayout()
-				}
 			}
 		default:
-			wasHeld := held.Peek()
 			held.Set(false)
-			if wasHeld && d.Wrap {
-				d.root.Relayout()
-			}
 		}
 	})
 }

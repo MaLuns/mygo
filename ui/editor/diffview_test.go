@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/internal/diff"
+	"github.com/egoist/mygo/internal/platform"
+	"github.com/egoist/mygo/internal/surface"
 	"github.com/egoist/mygo/internal/wait"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -2478,6 +2480,20 @@ func TestDiffPartsStayUnderThePointer(t *testing.T) {
 	}
 }
 
+type diffDragSurface struct {
+	platform.Surface
+	w, h float64
+}
+
+func (s *diffDragSurface) Native() platform.SurfaceNative           { return platform.SurfaceNative{} }
+func (s *diffDragSurface) Size() (float64, float64, float64)        { return s.w, s.h, 1 }
+func (s *diffDragSurface) RequestFrame()                            {}
+func (s *diffDragSurface) RefreshRate() float64                     { return 60 }
+func (s *diffDragSurface) PresentPixels([]byte, int, int, int)      {}
+func (s *diffDragSurface) SetCursor(platform.Cursor)                {}
+func (s *diffDragSurface) SetTextInput(platform.TextInputState)     {}
+func (s *diffDragSurface) UpdateAccessibility(*platform.AccessTree) {}
+
 func TestDiffSplitDragPreservesCumulativeDelta(t *testing.T) {
 	var oldB, newB strings.Builder
 	for i := range 80 {
@@ -2491,29 +2507,95 @@ func TestDiffSplitDragPreservesCumulativeDelta(t *testing.T) {
 		Wrap:         true,
 		SplitPercent: 50,
 	}
-	tt := ui.NewTester(func() {
-		DiffView(d).Style(style.Width(900), style.Height(400))
-	}, 900, 400)
-	tt.Frame()
-
-	div, ok := tt.AccessByRole(ui.RoleSplitter, "")
-	if !ok {
-		t.Fatal("missing diff splitter")
+	conn := &surface.Conn{
+		Surface: &diffDragSurface{w: 901, h: 400},
+		Post:    func(fn func()) { fn() },
 	}
-	start := div.Bounds.Center()
-	startPct := d.SplitPercent
+	ui.View(func() {
+		DiffView(d).Style(style.Width(901), style.Height(400))
+	}).AttachContent(conn)
+	defer conn.Detach()
+	conn.Event(platform.SurfaceEvent{Kind: platform.SurfaceFrame})
 
-	// Multiple pointer moves before a frame should accumulate from the grab
+	// Multiple pointer moves before a frame must accumulate from the grab
 	// position rather than losing intermediate deltas against stale layout widths.
-	tt.Press(start, 0)
+	conn.Event(platform.SurfaceEvent{Kind: platform.PointerMove, X: 450.5, Y: 200})
+	conn.Event(platform.SurfaceEvent{Kind: platform.PointerDown, X: 450.5, Y: 200, Clicks: 1})
 	for step := 1; step <= 12; step++ {
-		tt.MoveTo(ui.Point{X: start.X + float32(step*10), Y: start.Y})
+		conn.Event(platform.SurfaceEvent{Kind: platform.PointerMove, X: 450.5 + float64(step*10), Y: 200})
 	}
-	tt.Release(ui.Point{X: start.X + 120, Y: start.Y})
-	tt.Frame()
+	conn.Event(platform.SurfaceEvent{Kind: platform.PointerUp, X: 570.5, Y: 200})
+	conn.Event(platform.SurfaceEvent{Kind: platform.SurfaceFrame})
 
-	delta := d.SplitPercent - startPct
-	if delta < 10 || delta > 18 {
-		t.Fatalf("diff split drag lost or distorted delta: start=%.2f end=%.2f delta=%.2f", startPct, d.SplitPercent, delta)
+	if a, b, _ := sideWidths(d); math.Abs(float64(a-570)) > 1 || math.Abs(float64(b-330)) > 1 {
+		t.Fatalf("batched pointer moves lost delta: oldW=%.2f newW=%.2f SplitPercent=%.2f, want 570/330", a, b, d.SplitPercent)
+	}
+
+	// Multiple key presses before a frame must also accumulate.
+	for range 3 {
+		conn.Event(platform.SurfaceEvent{Kind: platform.KeyPressed, Key: platform.KeyRight})
+	}
+	conn.Event(platform.SurfaceEvent{Kind: platform.SurfaceFrame})
+	if a, _, _ := sideWidths(d); math.Abs(float64(a-600)) > 1 {
+		t.Fatalf("batched KeyRight presses lost delta: oldW=%.2f, want 600", a)
+	}
+
+	// Click without moving must not overwrite SplitPercent when unset (0) or clamped.
+	d2 := splitDiff(false)
+	tt := newTester(func() { DiffView(d2).Style(fillStyle) }, 901, 400)
+	tt.Frame()
+	tt.Press(450.5, 200)
+	tt.Release(450.5, 200)
+	if d2.SplitPercent != 0 {
+		t.Fatalf("click without moving changed default SplitPercent from 0 to %v", d2.SplitPercent)
+	}
+	d2.SideMin = 270
+	d2.SplitPercent = 10
+	d2.root.Relayout()
+	tt.Frame()
+	tt.Press(270.5, 200)
+	tt.Move(200, 200)
+	tt.Release(200, 200)
+	if d2.SplitPercent != 10 {
+		t.Fatalf("dragging into minimum clamp overwrote SplitPercent from 10 to %v", d2.SplitPercent)
+	}
+}
+
+func TestDiffSplitResizeAlignsLongWrappedLines(t *testing.T) {
+	var oldB, newB strings.Builder
+	for i := range 500 {
+		fmt.Fprintf(&oldB, "line %03d %s\n", i, strings.Repeat("word ", 20))
+		fmt.Fprintf(&newB, "line %03d %s\n", i, strings.Repeat("word ", 20))
+	}
+	d := &DiffState{
+		Old:             NewBuffer(oldB.String()),
+		New:             NewBuffer(newB.String()),
+		Layout:          DiffSplit,
+		Wrap:            true,
+		SplitPercent:    50,
+		ExpandUnchanged: true,
+	}
+	tt := newTester(func() { DiffView(d).Style(fillStyle) }, 901, 400)
+	tt.Frame()
+	for tt.FramePending() {
+		tt.Frame()
+	}
+
+	d.SplitPercent = 30
+	d.root.Relayout()
+	tt.Frame()
+	for frames := 1; tt.FramePending(); frames++ {
+		if frames > 20 {
+			t.Fatal("wrapped split diff never stopped asking for frames after resize")
+		}
+		tt.Frame()
+	}
+
+	ha, hb := &d.eds[0].view.heights, &d.eds[1].view.heights
+	if ha.total() != hb.total() {
+		t.Fatalf("sides misaligned after split resize: oldTotal=%.1f newTotal=%.1f", ha.total(), hb.total())
+	}
+	if ga, gb := rowsTop(ha, 450), rowsTop(hb, 450); ga != gb {
+		t.Fatalf("line 450 misaligned after split resize: old=%.1f new=%.1f", ga, gb)
 	}
 }
