@@ -365,3 +365,71 @@ func TestMinimapFollowsTheTabSize(t *testing.T) {
 		t.Fatal("the minimap kept the tabs it had")
 	}
 }
+
+// Active selections paint on the minimap rows they touch and update as the
+// selection changes or clears.
+func TestMinimapPaintsSelectionAndTracksUpdates(t *testing.T) {
+	source := "alpha line\nbeta second line\ngamma third line\ndelta fourth line\n"
+	state := &State{Buffer: NewBuffer(source)}
+	tt := besideMinimap(state)
+	minimapPix := func(img *image.RGBA) []byte {
+		b := img.Bounds()
+		b.Min.X = b.Max.X - b.Dx()*86/400
+		var pix []byte
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			pix = append(pix, img.Pix[img.PixOffset(b.Min.X, y):img.PixOffset(b.Max.X-1, y)+4]...)
+		}
+		return pix
+	}
+	before := minimapPix(tt.Image())
+
+	// Select from middle of line 1 to middle of line 2.
+	a := state.Buffer.Offset(Pos{Line: 1, Col: 5})
+	z := state.Buffer.Offset(Pos{Line: 2, Col: 6})
+	state.SetSelections(Selection{Anchor: a, Head: z})
+	tt.Frame()
+	tt.Frame()
+
+	m := state.ed.minimaps[0]
+	if len(m.rows[0].sels) != 0 {
+		t.Fatalf("row 0 unexpectedly selected: %+v", m.rows[0].sels)
+	}
+	if len(m.rows[1].sels) != 1 || m.rows[1].sels[0].from != 5 || !m.rows[1].sels[0].toEnd {
+		t.Fatalf("row 1 sels = %+v, want [{from:5 toEnd:true}]", m.rows[1].sels)
+	}
+	if len(m.rows[2].sels) != 1 || m.rows[2].sels[0].from != 0 || m.rows[2].sels[0].to != 6 || m.rows[2].sels[0].toEnd {
+		t.Fatalf("row 2 sels = %+v, want [{from:0 to:6 toEnd:false}]", m.rows[2].sels)
+	}
+	selected := minimapPix(tt.Image())
+	if bytes.Equal(before, selected) {
+		t.Fatal("selection did not paint on the minimap")
+	}
+
+	// Collapsing the selection clears minimap highlights.
+	state.SetSelections(Selection{Anchor: 0, Head: 0})
+	tt.Frame()
+	tt.Frame()
+	if len(m.rows[1].sels) != 0 || len(m.rows[2].sels) != 0 {
+		t.Fatalf("cleared selection left minimap sels: row1=%+v row2=%+v", m.rows[1].sels, m.rows[2].sels)
+	}
+	if after := minimapPix(tt.Image()); !bytes.Equal(before, after) {
+		t.Fatal("minimap kept stale selection paint after clearing selection")
+	}
+}
+
+func TestMinimapSelectionLongUTF8Line(t *testing.T) {
+	line := "x" + strings.Repeat("界", 100) + "\nnext\n"
+	state := &State{Buffer: NewBuffer(line)}
+	tt := besideMinimap(state)
+	// Byte 200 falls inside a 3-byte UTF-8 rune ("界"); measuring the prefix
+	// must step back to a valid rune boundary rather than splitting UTF-8.
+	a := 1 + 3*60  // 181
+	z := 1 + 3*75  // 226
+	state.SetSelections(Selection{Anchor: a, Head: z})
+	tt.Frame()
+	tt.Frame()
+	_ = tt.Image()
+	if len(state.ed.minimaps[0].rows[0].sels) != 1 {
+		t.Fatalf("expected 1 selection span on long UTF-8 row, got %+v", state.ed.minimaps[0].rows[0].sels)
+	}
+}

@@ -38,23 +38,32 @@ type minimap struct {
 
 // minimapRow is a row of a minimap: a row of the editor, so a wrapped
 // line has several and a folded one none, and what it paints.
+// minimapSel is a selected byte span within a minimap row's displayed text.
+type minimapSel struct {
+	from, to int
+	toEnd    bool
+}
+
 type minimapRow struct {
 	el ui.Element
 	// line is its text's, past the last for the blank the view scrolls
 	// into below it, and wrap which of the line's rows it is.
 	line, wrap int
 	runs       []minimapRun
+	sels       []minimapSel
+	selText    string
 	theme      *Theme
 	tab        int
 	lit        bool
 }
 
-// minimapSeen is what of the editor's scrolling a minimap lights.
+// minimapSeen is what of the editor's scrolling and selections a minimap lights.
 type minimapSeen struct {
 	scroll, total float64
 	viewH         float32
 	version       uint64
 	theme         *Theme
+	selsHash      uint64
 }
 
 // Minimap shows st's buffer small beside its editor, a syntax-colored row
@@ -157,13 +166,15 @@ func (m *minimap) Place(w, h float32) {
 			}
 		}
 		var runs []minimapRun
+		var sels []minimapSel
+		var selText string
 		if shown {
-			runs = text.runs(line, wrap)
+			runs, sels, selText = text.row(line, wrap)
 		}
 		lit := i >= litFirst && i <= litLast
 		r.line, r.wrap = line, wrap
-		if r.lit != lit || r.theme != ed.theme || r.tab != tab || !slices.Equal(r.runs, runs) {
-			r.lit, r.theme, r.tab, r.runs = lit, ed.theme, tab, runs
+		if r.lit != lit || r.theme != ed.theme || r.tab != tab || !slices.Equal(r.runs, runs) || !slices.Equal(r.sels, sels) || r.selText != selText {
+			r.lit, r.theme, r.tab, r.runs, r.sels, r.selText = lit, ed.theme, tab, runs, sels, selText
 			r.el.Repaint()
 		}
 		r.el.Place(minimapPadX, float32(minimapPadY+i*minimapRowStep), inner, minimapRowStep)
@@ -185,10 +196,10 @@ type minimapText struct {
 // longer one, as of minified JSON, are each tokenized by itself.
 const minimapTokenized = 20_000
 
-// runs returns what row wrap of line shows. A wrapped line is cut into
-// its rows evenly, near enough to where the editor breaks it at this
-// size, without laying it out.
-func (t *minimapText) runs(line, wrap int) []minimapRun {
+// row returns what row wrap of line shows along with any active selection spans
+// touching that row. A wrapped line is cut into its rows evenly, near enough to
+// where the editor breaks it at this size, without laying it out.
+func (t *minimapText) row(line, wrap int) (runs []minimapRun, sels []minimapSel, selText string) {
 	ed := &t.m.st.ed
 	if t.line != line {
 		t.line, t.text, t.tokens = line, t.m.st.Buffer.Line(line), t.tokens[:0]
@@ -205,7 +216,8 @@ func (t *minimapText) runs(line, wrap int) []minimapRun {
 		return at
 	}
 	from := cut(wrap)
-	s := minimapShown(t.text[from:cut(wrap+1)])
+	to := cut(wrap + 1)
+	s := minimapShown(t.text[from:to])
 	var tokens []Token
 	switch {
 	case t.highlighter == nil:
@@ -222,13 +234,63 @@ func (t *minimapText) runs(line, wrap int) []minimapRun {
 			}
 		}
 	}
-	start := t.m.st.Buffer.Offset(Pos{Line: line}) + from
-	return minimapRuns(s, tokens, ed.view.semantic.between(start, start+len(s)), start)
+	lineStart := t.m.st.Buffer.Offset(Pos{Line: line})
+	start := lineStart + from
+	runs = minimapRuns(s, tokens, ed.view.semantic.between(start, start+len(s)), start)
+	if len(ed.sels) > 0 {
+		rowEnd := lineStart + to
+		lineEnd := lineStart + len(t.text)
+		isLastWrap := wrap+1 >= n
+		hasNewline := line+1 < t.m.st.Buffer.LineCount()
+		for _, sel := range ed.sels {
+			if sel.empty() {
+				continue
+			}
+			sa, sz := sel.start(), sel.end()
+			if sz <= start {
+				continue
+			}
+			if isLastWrap && hasNewline {
+				if sa > lineEnd {
+					continue
+				}
+			} else if sa >= rowEnd {
+				continue
+			}
+			a := min(max(0, sa-start), len(s))
+			toEnd := sz > rowEnd || (isLastWrap && hasNewline && sz > lineEnd)
+			z := min(max(a, sz-start), len(s))
+			if toEnd || z > a {
+				sels = append(sels, minimapSel{from: a, to: z, toEnd: toEnd})
+			}
+		}
+		if len(sels) > 0 {
+			selText = s
+		}
+	}
+	return runs, sels, selText
+}
+
+func minimapSelsHash(sels []sel) uint64 {
+	var h uint64
+	for _, s := range sels {
+		if s.empty() {
+			continue
+		}
+		if h == 0 {
+			h = 14695981039346656037
+		}
+		h ^= uint64(s.start())
+		h *= 1099511628211
+		h ^= uint64(s.end())
+		h *= 1099511628211
+	}
+	return h
 }
 
 func (m *minimap) sees() minimapSeen {
 	ed := &m.st.ed
-	return minimapSeen{ed.scrollY, ed.view.heights.total(), ed.viewH, ed.view.version, ed.theme}
+	return minimapSeen{ed.scrollY, ed.view.heights.total(), ed.viewH, ed.view.version, ed.theme, minimapSelsHash(ed.sels)}
 }
 
 // followMinimaps places the minimaps again when what they light moved as
@@ -266,10 +328,44 @@ func (m *minimap) paintRow(p *ui.Painter, rect ui.Rect, r *minimapRow) {
 	}
 	sys := orShared(m.st.ed.view.sys)
 	face := text.Style{Family: "monospace", Size: 2}
-	x := rect.X
 	// A tab is its columns of spaces, not the text system's tab stop.
 	tab := strings.Repeat(" ", r.tab)
 	p.Clip(rect, 0, func() {
+		if len(r.sels) > 0 {
+			measure := func(off int) float32 {
+				if off <= 0 || len(r.selText) == 0 {
+					return 0
+				}
+				end := min(off, len(r.selText), 200)
+				for end > 0 && end < len(r.selText) && !utf8.RuneStart(r.selText[end]) {
+					end--
+				}
+				seg := r.selText[:end]
+				if seg == "" {
+					return 0
+				}
+				seg = strings.ReplaceAll(seg, "\t", tab)
+				return sys.Layout(text.Params{Text: seg, Style: face, NoWrap: true, KeepSpaces: true}).Width
+			}
+			for _, ms := range r.sels {
+				x0 := rect.X + measure(ms.from)
+				var x1 float32
+				if ms.toEnd {
+					x1 = rect.X + rect.W
+				} else {
+					x1 = rect.X + measure(ms.to)
+					if x1 < x0+2 {
+						x1 = x0 + 2
+					}
+				}
+				x0 = min(max(x0, rect.X), rect.X+rect.W)
+				x1 = min(max(x1, x0), rect.X+rect.W)
+				if x1 > x0 {
+					p.Fill(ui.Rect{X: x0, Y: rect.Y, W: x1 - x0, H: rect.H}, r.theme.Selection, 0)
+				}
+			}
+		}
+		x := rect.X
 		for _, run := range r.runs {
 			if x >= rect.X+rect.W {
 				break
