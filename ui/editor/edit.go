@@ -336,6 +336,12 @@ func (ed *editor) autoPair(t string) bool {
 			return sels
 		})
 	}
+	// Markdown fenced code block auto-pairing & consecutive backtick handling.
+	if t == "`" && isMarkdownAutoPairLang(l) {
+		if handled, paired := ed.autoPairMarkdownBacktick(); handled {
+			return paired
+		}
+	}
 	// Close it, where what follows allows: the end of the line,
 	// whitespace or a closing bracket, and not inside a string or a
 	// comment for quotes.
@@ -718,10 +724,19 @@ func (ed *editor) backspace() bool {
 		// goes together, as Zed's.
 		if l := ed.language(); l != nil && ed.o.autoClose && head == s.head {
 			prev := r.Slice(start, head)
+			matched := false
 			for _, p := range l.AutoClose {
 				if p.Open == prev && r.Slice(head, head+len(p.Close)) == p.Close && ed.autoclosedAt(head, p.Close) {
 					end = head + len(p.Close)
+					matched = true
 					break
+				}
+			}
+			if !matched && prev == "`" && isMarkdownAutoPairLang(l) {
+				if closeStr, ok := ed.autoclosedMarkdownFenceAt(head); ok &&
+					markdownTrailingBackticks(r.Slice(a, head)) == 3 &&
+					r.Slice(head, head+len(closeStr)) == closeStr {
+					end = head + len(closeStr)
 				}
 			}
 		}
