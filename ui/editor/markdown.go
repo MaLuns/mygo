@@ -182,15 +182,27 @@ func (ed *editor) markdownNewline() bool {
 			edits = append(edits, Edit{Start: clearFrom, End: s.head, Text: ""})
 			continue
 		}
-		edits = append(edits, Edit{Start: s.head, End: s.head, Text: "\n" + p.continuation()})
+		cont := p.continuation()
+		if p.list && !p.task {
+			if _, qPrefix, rest := stripMarkdownQuotes(text); p.end >= len(qPrefix) {
+				if _, fl, _, isFence := parseMarkdownFenceOpenLine(rest, ed.tabSize()); isFence && s.head >= a+p.end+fl {
+					cont = qPrefix + strings.Repeat(" ", markdownColumnWidth(rest[:p.end-len(qPrefix)], ed.tabSize()))
+				}
+			}
+		}
+		edits = append(edits, Edit{Start: s.head, End: s.head, Text: "\n" + cont})
 	}
 	sels := slices.Clone(ed.sels)
-	return ed.apply(edits, editOther, func(move func(int, bias) int) []sel {
+	ok := ed.apply(edits, editOther, func(move func(int, bias) int) []sel {
 		for i := range sels {
 			sels[i].collapse(move(sels[i].head, biasRight))
 		}
 		return sels
 	})
+	if ok {
+		ed.dropAutoclosedMarkdownFences()
+	}
+	return ok
 }
 
 // markdownFenced reports whether line lies inside a fenced code block.
@@ -235,6 +247,69 @@ func (ed *editor) autoclosedMarkdownFenceAt(off int) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// dropAutoclosedMarkdownFences clears tracked Markdown closing fences once
+// the user moves past the opening fence line (for example on Enter).
+func (ed *editor) dropAutoclosedMarkdownFences() {
+	ed.autoclosed = slices.DeleteFunc(ed.autoclosed, func(a autoclose) bool {
+		return isAutoclosedMarkdownFence(a.close)
+	})
+}
+
+type fenceBackspace struct {
+	selID    int
+	oldClose string
+	newClose string
+}
+
+// updateAutoclosedMarkdownFences removes or shrinks tracked Markdown closing
+// fences after a fence-aware Backspace edit succeeds.
+func (ed *editor) updateAutoclosedMarkdownFences(updates []fenceBackspace) {
+	ed.autoclosed = slices.DeleteFunc(ed.autoclosed, func(a autoclose) bool {
+		for _, u := range updates {
+			if a.sel == u.selID && a.close == u.oldClose && u.newClose == "" {
+				return true
+			}
+		}
+		return false
+	})
+	for i := range ed.autoclosed {
+		for _, u := range updates {
+			if u.newClose != "" && ed.autoclosed[i].sel == u.selID && ed.autoclosed[i].close == u.oldClose {
+				ed.autoclosed[i].close = u.newClose
+				break
+			}
+		}
+	}
+}
+
+// markdownAutoFenceAt reports whether off sits immediately between a freshly
+// auto-paired opening fence of 3+ backticks (outside any earlier unclosed
+// fence) and its matching auto-inserted closing fence line.
+func (ed *editor) markdownAutoFenceAt(off int) (closeStr string, n int, ok bool) {
+	closeStr, ok = ed.autoclosedMarkdownFenceAt(off)
+	if !ok {
+		return "", 0, false
+	}
+	r := &ed.view.text
+	if r.Slice(off, off+len(closeStr)) != closeStr {
+		return "", 0, false
+	}
+	line := r.LineOf(off)
+	before := r.Slice(r.LineStart(line), off)
+	n = markdownTrailingBackticks(before)
+	if n < 3 {
+		return "", 0, false
+	}
+	qd, closePrefix, ok := markdownFencePrefixForHead(before[:len(before)-n], ed.tabSize())
+	if !ok || closeStr != "\n"+closePrefix+strings.Repeat("`", n) {
+		return "", 0, false
+	}
+	if open, openQD := ed.markdownFenceOpenBefore(line); open && qd >= openQD {
+		return "", 0, false
+	}
+	return closeStr, n, true
 }
 
 // markdownTrailingBackticks returns how many contiguous '`' bytes end s.
@@ -294,7 +369,7 @@ func parseMarkdownFenceOpenLine(rest string, tabSize int) (ch byte, length, inde
 	i := markdownSpaceLen(rest, 0)
 	indentCol = indentWidth(rest[:i], tabSize)
 	if i < len(rest) {
-		if p, has := parseMarkdownLine(rest); has && p.list {
+		if p, has := parseMarkdownLine(rest); has && p.list && !p.task {
 			i = p.end
 			indentCol = markdownColumnWidth(rest[:i], tabSize)
 		}
@@ -376,6 +451,21 @@ func (ed *editor) markdownFenceOpenBefore(line int) (open bool, openQuoteDepth i
 	return open, openQuoteDepth
 }
 
+// markdownFencePrefixForHead checks whether head (the text before an opening
+// backtick run on the current line) is a valid Markdown fence line prefix
+// (indentation, blockquotes, or a non-task list item marker), returning the
+// line's blockquote depth and the prefix for the closing fence line.
+func markdownFencePrefixForHead(head string, tabSize int) (quoteDepth int, closePrefix string, ok bool) {
+	qd, qPrefix, rest := stripMarkdownQuotes(head)
+	if markdownSpaceLen(rest, 0) == len(rest) {
+		return qd, head, true
+	}
+	if p, has := parseMarkdownLine(rest); has && p.list && !p.task && p.end == len(rest) {
+		return qd, qPrefix + strings.Repeat(" ", markdownColumnWidth(rest, tabSize)), true
+	}
+	return 0, "", false
+}
+
 // markdownFenceOpenPrefix checks whether before (the text on the current line
 // before the caret) ends with exactly two backticks preceded only by a valid
 // Markdown fence line prefix (indentation, blockquotes, or a list item marker).
@@ -385,15 +475,7 @@ func markdownFenceOpenPrefix(before string, tabSize int) (quoteDepth int, closeP
 	if markdownTrailingBackticks(before) != 2 {
 		return 0, "", false
 	}
-	head := before[:len(before)-2]
-	qd, qPrefix, rest := stripMarkdownQuotes(head)
-	if markdownSpaceLen(rest, 0) == len(rest) {
-		return qd, head, true
-	}
-	if p, has := parseMarkdownLine(rest); has && p.list && p.end == len(rest) {
-		return qd, qPrefix + strings.Repeat(" ", markdownColumnWidth(rest, tabSize)), true
-	}
-	return 0, "", false
+	return markdownFencePrefixForHead(before[:len(before)-2], tabSize)
 }
 
 // autoPairMarkdownBacktick handles backtick typing after an existing backtick
@@ -406,7 +488,7 @@ func markdownFenceOpenPrefix(before string, tabSize int) (quoteDepth int, closeP
 // It returns (true, false) when auto-pairing must be suppressed so a single
 // literal backtick is inserted (e.g. closing an unclosed fence or typing
 // consecutive backticks mid-line).
-func (ed *editor) autoPairMarkdownBacktick() (handled, paired bool) {
+func (ed *editor) autoPairMarkdownBacktick(pair *BracketPair) (handled, paired bool) {
 	r := &ed.view.text
 	anyPrevBacktick := false
 	for _, s := range ed.sels {
@@ -424,11 +506,8 @@ func (ed *editor) autoPairMarkdownBacktick() (handled, paired bool) {
 	allExtend := true
 	extendClosers := make([]string, len(ed.sels))
 	for i, s := range ed.sels {
-		line := r.LineOf(s.head)
-		a := r.LineStart(line)
-		before := r.Slice(a, s.head)
-		closeStr, ok := ed.autoclosedMarkdownFenceAt(s.head)
-		if !ok || markdownTrailingBackticks(before) < 3 || r.Slice(s.head, s.head+len(closeStr)) != closeStr {
+		closeStr, _, ok := ed.markdownAutoFenceAt(s.head)
+		if !ok {
 			allExtend = false
 			break
 		}
@@ -491,6 +570,10 @@ func (ed *editor) autoPairMarkdownBacktick() (handled, paired bool) {
 		}
 		qd, closePrefix, ok := markdownFenceOpenPrefix(before, tabSize)
 		if !ok {
+			allOpen = false
+			break
+		}
+		if len(pair.NotIn) > 0 && slices.Contains(pair.NotIn, ed.tokenAt(s.head)) {
 			allOpen = false
 			break
 		}
