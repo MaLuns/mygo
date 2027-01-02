@@ -298,6 +298,12 @@ func TestCodeEditorFindScrollMarksOpaque(t *testing.T) {
 	tt.Frame()
 	cm = ed.theme.CurrentMatch
 	checkScrollMark(t, tt, ed, st.LineTop(30), 5, style.RGB(cm.R, cm.G, cm.B))
+
+	// A transparent CurrentMatch stays hidden rather than turning opaque black.
+	st.Theme = &Theme{CurrentMatch: style.Transparent}
+	st.Refresh()
+	tt.Frame()
+	checkScrollMark(t, tt, ed, st.LineTop(30), 5, ed.theme.Background)
 	assertNoUntracked(t, tt)
 }
 
