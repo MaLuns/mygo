@@ -341,6 +341,21 @@ func TestDragDataObjectExtraMediums(t *testing.T) {
 	if got, err := readDragStream(gotStream.Handle); err != nil || !bytes.Equal(got, streamPayload) {
 		t.Fatalf("readDragStream = %q, %v; want %q", got, err, streamPayload)
 	}
+	// A second GetData gets an independent stream positioned at 0 even after
+	// the first stream was read to EOF.
+	var gotStream2 stgMedium
+	if hr := comCall(obj, dataGetData, uintptr(unsafe.Pointer(&feStream)), uintptr(unsafe.Pointer(&gotStream2))); failed(hr) {
+		t.Fatal(hresultError("GetData(TYMED_ISTREAM #2)", hr))
+	}
+	defer procReleaseStgMedium.Call(uintptr(unsafe.Pointer(&gotStream2)))
+	buf := make([]byte, len(streamPayload)+8)
+	var n uint32
+	if hr := comCall(gotStream2.Handle, 3, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), uintptr(unsafe.Pointer(&n))); failed(hr) {
+		t.Fatal(hresultError("IStream::Read(#2)", hr))
+	}
+	if !bytes.Equal(buf[:n], streamPayload) {
+		t.Fatalf("second GetData(TYMED_ISTREAM) read %q, want %q", buf[:n], streamPayload)
+	}
 
 	// TYMED_GDI via SetData (owned=0) -> QueryGetData + GetData returns a valid bitmap copy.
 	bi := bitmapInfoHeader{Width: 2, Height: -2, Planes: 1, BitCount: 32}
@@ -367,6 +382,27 @@ func TestDragDataObjectExtraMediums(t *testing.T) {
 	defer procReleaseStgMedium.Call(uintptr(unsafe.Pointer(&gotGDI)))
 	if gotGDI.Tymed != tymedGDI || gotGDI.Handle == 0 {
 		t.Fatalf("GetData(TYMED_GDI) returned %+v", gotGDI)
+	}
+
+	// EnumFormatEtc advertises the stored TYMED for extra formats.
+	var enum uintptr
+	if hr := comCall(obj, dataEnumFormatEtc, 1, uintptr(unsafe.Pointer(&enum))); hr != sOK {
+		t.Fatal(hresultError("EnumFormatEtc", hr))
+	}
+	defer release(enum)
+	gotTymed := map[uint16]uint32{}
+	for {
+		var fe formatEtc
+		if comCall(enum, 3, 1, uintptr(unsafe.Pointer(&fe)), 0) != sOK {
+			break
+		}
+		gotTymed[fe.Format] = fe.Tymed
+	}
+	if gotTymed[streamFmt] != tymedStream {
+		t.Fatalf("EnumFormatEtc stream format tymed = %d, want %d", gotTymed[streamFmt], tymedStream)
+	}
+	if gotTymed[gdiFmt] != tymedGDI {
+		t.Fatalf("EnumFormatEtc GDI format tymed = %d, want %d", gotTymed[gdiFmt], tymedGDI)
 	}
 }
 

@@ -17,6 +17,7 @@ import (
 )
 
 const (
+	cfPalette          = 9
 	tymedStream        = 4
 	tymedGDI           = 16
 	cbmInit            = 4
@@ -337,22 +338,29 @@ func duplicateExtraMedium(format uint16, m stgMedium) (stgMedium, bool) {
 	}
 	switch m.Tymed {
 	case tymedHGlobal:
-		cf := uintptr(format)
-		if format == cfBitmap {
-			cf = 0
-		}
-		h, _, _ := procOleDuplicateData.Call(m.Handle, cf, 0)
+		// Pass 0 so OleDuplicateData always duplicates HGLOBAL byte-wise,
+		// never misinterpreting CF_BITMAP/CF_PALETTE/CF_METAFILEPICT.
+		h, _, _ := procOleDuplicateData.Call(m.Handle, 0, 0)
 		if h == 0 {
 			return stgMedium{}, false
 		}
 		return stgMedium{Tymed: tymedHGlobal, Handle: h}, true
 	case tymedGDI:
-		h, _, _ := procOleDuplicateData.Call(m.Handle, cfBitmap, 0)
+		cf := uintptr(cfBitmap)
+		if format == cfPalette {
+			cf = cfPalette
+		}
+		h, _, _ := procOleDuplicateData.Call(m.Handle, cf, 0)
 		if h == 0 {
 			return stgMedium{}, false
 		}
 		return stgMedium{Tymed: tymedGDI, Handle: h}, true
 	case tymedStream:
+		var cloned uintptr
+		if !failed(comCall(m.Handle, 13, uintptr(unsafe.Pointer(&cloned)))) && cloned != 0 { // IStream::Clone
+			comCall(cloned, 5, 0, 0, 0) // IStream::Seek(0, STREAM_SEEK_SET)
+			return stgMedium{Tymed: tymedStream, Handle: cloned}, true
+		}
 		addRef(m.Handle)
 		return stgMedium{Tymed: tymedStream, Handle: m.Handle}, true
 	default:
