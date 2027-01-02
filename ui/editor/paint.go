@@ -1437,7 +1437,10 @@ func (ed *editor) paintScrollbars(p *ui.Painter, r ui.Rect) {
 					continue
 				}
 				last = yy
-				mark(y, v.lineHeight, 3, 4, ct.CurrentMatch)
+				// The translucent match color blends into a light
+				// track: the bar's marks draw opaque either theme.
+				cm := ct.CurrentMatch
+				mark(y, v.lineHeight, 3, 4, style.RGBA(cm.R, cm.G, cm.B, 1))
 			}
 		}
 		// App marks and diagnostics on the right, with diagnostics above.
