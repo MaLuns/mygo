@@ -415,7 +415,8 @@ func (e *engine) layoutLayer(l *layer) {
 	maxW := max(e.layerWidth(l)-2*margin, 0)
 	w, h := e.measure(l.root, maxW, inf)
 	w = min(w, maxW)
-	if l.place.MatchWidth && a.W > 0 {
+	matchW := l.place.MatchWidth && a.W > 0
+	if matchW {
 		// As wide as the anchor, and as high as it is at that width.
 		w = min(a.W, maxW)
 		_, h = e.measure(l.root, w, inf)
@@ -497,8 +498,8 @@ func (e *engine) layoutLayer(l *layer) {
 		if side == SideLeft {
 			room = left
 		}
-		if w > room {
-			w, h = e.measure(l.root, max(room, 0), inf)
+		if !matchW && room > 0 && w > room {
+			w, h = e.measure(l.root, room, inf)
 			w = min(w, maxW)
 		}
 		h = min(h, max(e.height-2*margin, 0))
