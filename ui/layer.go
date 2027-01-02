@@ -493,12 +493,21 @@ func (e *engine) layoutLayer(l *layer) {
 		} else if side == SideLeft && w > left && right > left {
 			side = SideRight
 		}
-		y = along(a.Y, a.H, h, e.height, false)
+		room := right
+		if side == SideLeft {
+			room = left
+		}
+		if w > room {
+			w, h = e.measure(l.root, max(room, 0), inf)
+			w = min(w, maxW)
+		}
 		h = min(h, max(e.height-2*margin, 0))
+		y = along(a.Y, a.H, h, e.height, false)
 		x = a.X + a.W + gap
 		if side == SideLeft {
 			x = a.X - gap - w
 		}
+		x = max(min(x, e.layerWidth(l)-margin-w), margin)
 	}
 	if l.side != side {
 		l.side = side
